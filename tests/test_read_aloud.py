@@ -2,8 +2,11 @@
 
 run: python3 -I -B tests/test_read_aloud.py
 """
+import importlib.machinery
+import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,6 +22,7 @@ STUBS = {
 class DetectorFactory: pass
 def detect_langs(text): return [type('Lang', (), {'lang': 'en'})]
 """,
+    'wordfreq.py': "def zipf_frequency(word, lang): return {'done': {'en': 5.5, 'it': 3.3}, 'fatto': {'en': 2, 'it': 6}, 'ok': {'en': 5.1, 'it': 5.2}}.get(word, {}).get(lang, 0)",
     'mlx/__init__.py': '',
     'mlx/core.py': 'def set_cache_limit(size): pass',
     'numpy.py': '',
@@ -59,11 +63,14 @@ class Case(unittest.TestCase):
         self.env = {**os.environ, 'READ_ALOUD_HOME': str(self.dir), 'CLAUDE_CODE_SESSION_ID': 's1'}
         self.env.pop('READ_ALOUD_NO_SAVE', None)
 
-    def run_cli(self, *args, stdin=''):
+    def run_cli(self, *args, stdin='', script=SCRIPT):
         """Run the script; return (exit code, stdout)."""
-        p = subprocess.run([sys.executable, '-B', str(SCRIPT), *args], input=stdin, env=self.env,
+        p = subprocess.run([sys.executable, '-B', str(script), *args], input=stdin, env=self.env,
                            capture_output=True, text=True, encoding='utf-8', timeout=30)
         return p.returncode, p.stdout
+
+    def save(self, text, session='s1'):
+        self.run_cli('--save', stdin=json.dumps({'session_id': session, 'last_assistant_message': text}))
 
     def start(self, *command):
         """A process in its own group, written in the PIDFILE as the current reading."""
@@ -86,6 +93,13 @@ class Read(Case):
             self.assertEqual(self.run_cli('--read', stdin=text), (3, ''), repr(text))
         self.assertIsNone(reading.poll())
         self.assertEqual(self.pidfile.read_text(), str(reading.pid))
+
+
+    def test_command_with_nothing_to_read_leaves_the_other_reading_alive(self):
+        reading = self.fake_reading('--read')
+        self.save('```sh\nls -l\n```')
+        self.assertEqual(self.run_cli(), (0, 'Nothing to read: code, links and IDs are skipped.\n'))
+        self.assertIsNone(reading.poll())
 
 
 class Worker(Case):
@@ -116,10 +130,24 @@ class Worker(Case):
             self.assertEqual(code, expected, error)
             self.assertIn(f' {logged}: ', line)
 
+    def test_language_of_short_replies(self):
+        for text, lang in (('Done.', 'en'), ('OK', 'en'), ('Fatto.', 'it')):
+            self.save(text)
+            self.assertIn(f'({lang}, voice', self.run_cli()[1], text)
+            self.run_cli('stop')
+
+    def test_stop_works_through_a_symlink_with_another_name(self):
+        # a slow load keeps the worker alive until stop
+        (self.dir / 'stubs/mlx/core.py').write_text('import time; time.sleep(30)')
+        link = self.dir / 'leggi'
+        link.symlink_to(SCRIPT)
+        self.save('Done.')
+        self.assertEqual(self.run_cli(script=link)[0], 0)
+        self.assertEqual(self.run_cli('stop', script=link), (0, '■ stopped\n'))
+        self.assertEqual([p.name for p in self.dir.glob('job-*')], [])
 
     def test_numbers_are_not_translated(self):
-        data = json.dumps({'session_id': 's1', 'last_assistant_message': '15:53'})
-        self.run_cli('--save', stdin=data)
+        self.save('15:53')
         code, out = self.run_cli('it')
         self.run_cli('stop')
         self.assertEqual((code, out.splitlines()[0]), (0, '▶ #1 (it, voice if_sara): 15:53'))
@@ -151,6 +179,13 @@ class History(Case):
             self.assertEqual(self.run_cli('--save', stdin=data), (0, ''))
         self.assertEqual(self.run_cli('-l'), (0, ' 1. Second message.\n 2. First message.\n'))
 
+    def test_another_session_stays_private(self):
+        self.save('Private.', session='other')
+        for args in ((), ('-l',)):
+            self.assertIn('No saved replies for this session', self.run_cli(*args)[1])
+        del self.env['CLAUDE_CODE_SESSION_ID']  # outside Claude Code: the newest session
+        self.assertEqual(self.run_cli('-l'), (0, ' 1. Private.\n'))
+
     def test_old_sessions_go_and_home_is_private(self):
         home = self.dir / 'home'
         self.env['READ_ALOUD_HOME'] = str(home)
@@ -162,6 +197,45 @@ class History(Case):
         self.run_cli('--save', stdin=json.dumps({'session_id': 's1', 'last_assistant_message': 'Hi.'}))
         self.assertEqual(sorted(p.name for p in (home / 'history').iterdir()), ['recent', 's1'])
         self.assertEqual(home.stat().st_mode & 0o777, 0o700)
+
+
+class Text(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader('read_aloud', str(SCRIPT))
+        cls.m = importlib.util.module_from_spec(importlib.util.spec_from_loader('read_aloud', loader))
+        loader.exec_module(cls.m)
+
+    def test_clean(self):
+        for md, spoken in (
+            ('Due 31/12/2026 at noon.', 'Due 31/12/2026 at noon.'),
+            ('yes/no/maybe', 'yes no maybe'),
+            ('from v1.5/v1.6', 'from v1.5/v1.6'),
+            ('Costs 1500000 euro, job 1767294123456.', 'Costs 1500000 euro, job.'),
+            ('2*3 = 6, 2 * 3, 10~20, HEAD~1', '2 × 3 = 6, 2 × 3, 10 20, HEAD 1'),
+            ('**Two** open **PR**s, ~~old~~ *new*', 'Two open PRs, old new'),
+            ('Open `src/app/button` and src/app/page.tsx in ~/Code/web.', 'Open button and page.tsx in web.'),
+        ):
+            self.assertEqual(self.m.clean(md), spoken, md)
+
+    def test_each_line_ends_with_a_pause(self):
+        text = self.m.clean('# Title\n- first\n- second:\n- third,\n\nEnd')
+        self.assertEqual(self.m.chunks(text), ['Title. first. second: third. End'])
+
+    def test_italian_numbers(self):
+        for text, spoken in (('1.500.000 euro.', '1500000 euro.'), ('Costa 1.500.', 'Costa 1500.'),
+                             ('1.500,5', '1500 virgola 5'), ('2 × 3', '2 per 3'), ('2.1.287', '2 1 287'), ('0.125', '0 125'),
+                             ('192.168.1.100', '192 168 1 100'), ('13.11.2026', '13 11 2026')):
+            out = text
+            for pattern, new in self.m.GLUED:
+                out = re.sub(pattern, new, out)
+            self.assertEqual(out, spoken, text)
+
+    def test_long_sentences_are_split_not_cut(self):
+        words = [f'palabra{i}' for i in range(120)]
+        pieces = self.m.espeak_phonemes(lambda text: (text, None))(', '.join(words))
+        self.assertTrue(all(len(p) <= 510 for p in pieces))
+        self.assertEqual(re.findall(r'\w+', ' '.join(pieces)), words)
 
 
 if __name__ == '__main__':

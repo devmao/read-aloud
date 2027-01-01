@@ -1,6 +1,6 @@
 {
   "name": "read-aloud",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Reads Claude Code replies aloud with a local voice: a play/stop button on each reply and a command. macOS on Apple Silicon only.",
   "author": { "name": "Maurizio Pucci" },
   "license": "MIT"

@@ -26,7 +26,8 @@ The first three bullets describe `! read-aloud`; see "Button" for what differs.
   `CLAUDE_CODE_SESSION_ID` (outside Claude Code: the session with the newest
   reply), makes it speakable (`clean()`: drops markdown, code blocks, URLs,
   hashes, UUIDs and ID-like tokens; reads paths as their final name), detects
-  the language with langdetect, translates when `lang` differs, and starts a
+  the language (wordfreq under 10 words, where langdetect is unreliable, then
+  langdetect), translates when `lang` differs, and starts a
   detached worker.
 - **Speak.** The worker loads the model with `HF_HUB_OFFLINE=1` (voices come
   from the same cached repo via `model.repo_id`), renders
@@ -50,7 +51,7 @@ reading (button, `! read-aloud`, another session) stops the current one.
 Limits: fullscreen terminal only; a click, no hotkey; a reload of the mod stops
 the reading in progress.
 
-The mod tests run locally with `claude plugin test .` in the plugin folder, not in CI.
+The mod tests run locally with `claude plugin test .` in the plugin folder (about 1 minute) and in CI.
 
 ## Numbering
 
