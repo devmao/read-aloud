@@ -2,6 +2,10 @@
 
 A Claude Code plugin that reads Claude's replies aloud, only when you ask. The voice runs on your Mac ([Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) on MLX). It skips what makes no sense to a listener: code blocks, links, hashes and IDs.
 
+https://github.com/user-attachments/assets/a2614f35-761b-4ebc-87a3-020f9f8c54d4
+
+*Rebuilt from a real session; waits are shortened. The voices are the plugin's own output.*
+
 ## Requirements
 
 - A Mac with Apple Silicon
