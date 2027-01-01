@@ -77,8 +77,8 @@ def save() -> None:
 
 def session_folder() -> Path | None:
     session = os.environ.get("CLAUDE_CODE_SESSION_ID")
-    if session and (HISTORY / session).is_dir():
-        return HISTORY / session
+    if session:  # never another session: its replies can be private
+        return HISTORY / session if (HISTORY / session).is_dir() else None
     # outside Claude Code: the session with the newest reply
     folders = [f for f in HISTORY.glob("*") if f.is_dir() and any(f.glob("*.md"))]
     return max(folders, key=lambda f: max(p.stat().st_mtime for p in f.glob("*.md")), default=None)
@@ -93,7 +93,7 @@ PATH_LIKE = re.compile(r"(?<![\w:/])[~.]{0,2}[\w.@-]*(?:/[\w.@-]*)+")
 CODES = re.compile(
     r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b"      # UUID
     r"|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,64}\b"          # hash (git, sha)
-    r"|\b\d{6,}\b"                                                    # timestamps, numeric IDs
+    r"|(?<![\w.,])\d{10,}\b"                                         # timestamps, numeric IDs; not amounts
 )
 
 
@@ -104,13 +104,14 @@ def _is_id(tok: str) -> bool:
 
 
 def _path_name(m: re.Match) -> str:
-    """Path → final name (`~/.local/bin/read-aloud` → read-aloud); `IT/EN` stays."""
+    """Path → final name (`~/.local/bin/read-aloud` → read-aloud); IT/EN, 31/12/2026 and yes/no/maybe stay."""
     tok = m.group(0)
     names = [s for s in tok.split("/") if s.strip(".~")]
     if names and _is_id(names[-1]):
         return ""
-    path = tok.startswith(("~", "/", ".")) or tok.count("/") > 1 or tok.endswith("/") \
-        or re.search(r"\.\w{1,5}$", names[-1] if names else "")
+    in_code = m.string[max(0, m.start() - 1):m.start()] == "`" and re.search(r"[^\W\d_]", tok)
+    path = tok.startswith(("~", "/", ".")) or tok.endswith("/") or (tok.count("/") > 1 and in_code) \
+        or re.search(r"\.[A-Za-z]\w{0,4}$", names[-1] if names else "")
     return names[-1].lstrip(".") if path and names else tok
 
 
@@ -128,6 +129,9 @@ def clean(md: str) -> str:
     text = re.sub(r"\b[\w-]{10,}\b", lambda m: "" if _is_id(m.group(0)) else m.group(0), text)
     text = re.sub(r"(?<=[A-Za-z])/(?=[A-Za-z])", " ", text)          # stash/pull → stash pull
     text = text.replace("_", " ")                                     # HF_HUB → HF HUB
+    text = re.sub(r"(?<!\w)\*\*(?=\S)([^*\n]+)\*\*", r"\1", text)     # **PR**s → PRs
+    text = re.sub(r"(?<=\d)( ?)\*\1(?=\d)", " × ", text)            # 2*3 → 2 × 3
+    text = re.sub(r"(?<=\w)[*~]+(?=\w)", " ", text)                  # HEAD~1 → HEAD 1
     text = re.sub(r"[*`~]+", "", text)
     text = re.sub(r"(?<=\w)-(?=[\s,.;:)]|$)", "", text, flags=re.M)  # read-aloud-<hash> → read-aloud
     text = re.sub(r"\(\s*[,;:.#-]*\s*\)", "", text)                  # parentheses left empty
@@ -138,6 +142,17 @@ def clean(md: str) -> str:
 
 def detect(text: str) -> str:
     """Most likely language, with preference for those in LANG_NAMES."""
+    words = re.findall(r"[^\W\d_]+", text.lower())
+    if not words:
+        return "en"
+    if len(words) < 10:  # langdetect is wrong on short texts ("Done." → it): compare how common the words are
+        from wordfreq import zipf_frequency
+
+        score = {lang: sum(zipf_frequency(w, lang) for w in words) / len(words) for lang in LANG_NAMES}
+        best = max(score, key=score.get)
+        if score[best] > 3:  # below: words of none of these languages
+            return best if score[best] > score["en"] + 0.9 else "en"  # OK, No.: common everywhere
+
     from langdetect import DetectorFactory, detect_langs
 
     DetectorFactory.seed = 0
@@ -165,6 +180,7 @@ def translate(text: str, lang: str) -> str:
 
 def chunks(text: str, limits: tuple[int, ...] = (160, 240, 450)) -> list[str]:
     """Growing chunks: the voice starts early and the next chunk is ready in time."""
+    text = re.sub(r"(?<![.!?:;…\s])[ \t,]*\n", ".\n", text)  # headings and list items: a pause after each line
     parts, cur = [], ""
     for sentence in re.split(r"(?<=[.!?:;])\s+|\n+", text):
         limit = limits[min(len(parts), len(limits) - 1)]
@@ -187,7 +203,8 @@ def split_point(text: str) -> int | None:
 # punctuation inside numbers and names: phonemizer splits it off like real punctuation, and Kokoro pauses there
 # (Italian text only, so the spoken words are Italian)
 GLUED = [
-    (r"(?<=\d)\.(?=\d{3}\b)", ""),           # 1.500 → 1500
+    (r"(?<![\d.])[1-9]\d{0,2}(?:\.\d{3})+(?!\.?\d)", lambda m: m[0].replace(".", "")),  # 1.500 → 1500, not 2.1.287
+    (r" × ", " per "),
     (r"(?<=\d),(?=\d)", " virgola "),        # 8,7 → 8 virgola 7
     (r"(?<=\d):00\b", ""),                   # alle 9:00 → alle 9
     (r"(?<=\d):(?=\d)", " e "),              # 15:53 → 15 e 53
@@ -204,6 +221,17 @@ EN_WORDS = {"test", "file", "computer", "bug", "link", "web", "app", "server", "
 IT_WORDS = {"do", "ago"}
 CS_LETTERS = set("čďěňřšťůýž")  # only Czech among the languages of the texts read
 CS_ACUTE = set("áíú")  # Spanish too: García, Martínez
+
+
+def espeak_phonemes(g2p):
+    """Phonemes for the other espeak languages, split where the pipeline would cut a long sentence short."""
+    def phonemes(text: str) -> list[str]:
+        ps, cut = g2p(text)[0].strip(), split_point(text)
+        if len(ps) <= 510 or cut is None:  # 510: Kokoro's maximum for one phoneme string
+            return [ps[:510]] if ps else []
+        return phonemes(text[:cut]) + phonemes(text[cut:])
+
+    return phonemes
 
 
 def italian_phonemes(it_g2p):
@@ -288,8 +316,11 @@ def render(model, text: str, lang: str):
     import numpy as np
 
     voice, lang_code = VOICES.get(lang, VOICES["en"])
-    pipeline = model._get_pipeline(lang_code) if lang == "it" else None
-    phonemes = italian_phonemes(pipeline.g2p) if pipeline else None  # espeak reads English with Italian sounds
+    pipeline = phonemes = None
+    if lang_code != "a":
+        pipeline = model._get_pipeline(lang_code)
+        # espeak reads English with Italian sounds
+        phonemes = (italian_phonemes if lang == "it" else espeak_phonemes)(pipeline.g2p)
     for piece in chunks(text):
         segs = phonemes(piece) if phonemes else [piece]
         for j, seg in enumerate(segs):
@@ -432,9 +463,7 @@ def main(argv: list[str]) -> None:
         return
     if argv[:1] == ["--worker"]:
         try:
-            job = Path(argv[1])
-            spec = json.loads(job.read_text())
-            job.unlink()
+            spec = json.load(sys.stdin)
             worker(spec["text"], spec["lang"], spec.get("target"))
         except Exception as e:
             log_error(e)
@@ -468,18 +497,25 @@ def main(argv: list[str]) -> None:
         sys.exit(f"Only {len(msgs)} saved replies in this session.")
 
     text = clean(msgs[n - 1].read_text())
+    if not text:
+        print("Nothing to read: code, links and IDs are skipped.")
+        return
     lang = detect(text)
     if target and not re.search(r"[^\W\d_]", text):  # only numbers or symbols: nothing to translate
         lang, target = target, None
     stop()
-    job = HOME / f"job-{time.time_ns()}.json"
-    job.write_text(json.dumps({"text": text, "lang": lang, "target": target}))
     proc = subprocess.Popen(
-        [sys.executable, __file__, "--worker", str(job)],
-        start_new_session=True, stdin=subprocess.DEVNULL,
+        # the real path: stop() looks for the name read-aloud, and a symlink can have another one
+        [sys.executable, os.path.realpath(__file__), "--worker"],
+        start_new_session=True, stdin=subprocess.PIPE, text=True,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     PIDFILE.write_text(str(proc.pid))
+    try:
+        with proc.stdin:  # not a file: a killed worker would leave the text on the disk
+            json.dump({"text": text, "lang": lang, "target": target}, proc.stdin)
+    except BrokenPipeError:  # another command stopped the worker already
+        pass
     action = f"{lang} → translating into {target}" if target and target != lang else lang
     voice = VOICES.get(target or lang, VOICES["en"])[0]
     print(f"▶ #{n} ({action}, voice {voice}): {preview(msgs[n - 1], 60)}")
