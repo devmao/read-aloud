@@ -1,0 +1,490 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11,<3.14"
+# dependencies = [
+#   "mlx-audio[tts]==0.5.8", "misaki[en]>=0.9.4", "langdetect>=1.0.9", "sounddevice>=0.5.3", "wordfreq>=3.1",
+#   # torch 2.16 has no torch.jit.script, which spaCy uses for English words: without the limit read-aloud stays silent
+#   "torch<2.15",
+#   "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+# ]
+# ///
+"""Reads a Claude Code reply aloud, on demand.
+
+  read-aloud            latest reply of this session
+  read-aloud 3          third-newest reply
+  read-aloud it         latest, translated into Italian unless it already is
+  read-aloud 2 en       second-newest, translated into English unless it already is
+  read-aloud -l         numbered list of the latest replies
+  read-aloud stop       stops the reading
+  read-aloud --setup    downloads the model (once, needs the network)
+
+The Claude Code Stop hook saves the replies (`read-aloud --save`) and reads nothing aloud.
+`read-aloud --read` (internal, for the button) reads the text on stdin at once, in the foreground.
+The language is detected automatically. Local voice: Kokoro on MLX (Apple Silicon),
+with no network while it reads. Only the translation goes through Claude.
+"""
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+LANG_NAMES = {
+    "it": "Italian", "en": "English", "fr": "French",
+    "de": "German", "es": "Spanish", "pt": "Portuguese",
+}
+
+MODEL = "mlx-community/Kokoro-82M-bf16"
+# language → (voice, Kokoro lang_code); voices in MODEL/voices (it: if_sara, im_nicola)
+VOICES = {
+    "it": ("if_sara", "i"), "en": ("af_heart", "a"), "fr": ("ff_siwis", "f"),
+    "es": ("ef_dora", "e"), "pt": ("pf_dora", "p"),
+}
+SPEED = 1.0
+KEEP_PER_SESSION = 50
+KEEP_DAYS = 30
+
+HOME = Path(os.environ.get("READ_ALOUD_HOME", Path.home() / ".cache" / "read-aloud"))
+HISTORY = HOME / "history"
+PIDFILE = HOME / "worker.pid"
+LOG = HOME / "worker.log"
+
+
+def save() -> None:
+    """Stop hook: saves last_assistant_message in the history of the session."""
+    if os.environ.get("READ_ALOUD_NO_SAVE"):
+        return
+    data = json.load(sys.stdin)
+    text = (data.get("last_assistant_message") or "").strip()
+    session = data.get("session_id") or "nosession"
+    if not text:
+        return
+    folder = HISTORY / session
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{time.time_ns()}.md").write_text(text)
+    for old in sorted(folder.glob("*.md"))[:-KEEP_PER_SESSION]:
+        old.unlink()
+    for session_dir in HISTORY.iterdir():
+        if session_dir.stat().st_mtime < time.time() - KEEP_DAYS * 86400:
+            shutil.rmtree(session_dir, ignore_errors=True)
+
+
+def session_folder() -> Path | None:
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if session and (HISTORY / session).is_dir():
+        return HISTORY / session
+    # outside Claude Code: the session with the newest reply
+    folders = [f for f in HISTORY.glob("*") if f.is_dir() and any(f.glob("*.md"))]
+    return max(folders, key=lambda f: max(p.stat().st_mtime for p in f.glob("*.md")), default=None)
+
+
+def messages() -> list[Path]:
+    folder = session_folder()
+    return sorted(folder.glob("*.md"), reverse=True) if folder else []
+
+
+PATH_LIKE = re.compile(r"(?<![\w:/])[~.]{0,2}[\w.@-]*(?:/[\w.@-]*)+")
+CODES = re.compile(
+    r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b"      # UUID
+    r"|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,64}\b"          # hash (git, sha)
+    r"|\b\d{6,}\b"                                                    # timestamps, numeric IDs
+)
+
+
+def _is_id(tok: str) -> bool:
+    """Long tokens that mix letters and digits (tool IDs, job IDs, model repos): not speakable."""
+    digits, letters = sum(c.isdigit() for c in tok), sum(c.isalpha() for c in tok)
+    return len(tok) >= 10 and digits >= 3 and letters >= 3
+
+
+def _path_name(m: re.Match) -> str:
+    """Path → final name (`~/.local/bin/read-aloud` → read-aloud); `IT/EN` stays."""
+    tok = m.group(0)
+    names = [s for s in tok.split("/") if s.strip(".~")]
+    if names and _is_id(names[-1]):
+        return ""
+    path = tok.startswith(("~", "/", ".")) or tok.count("/") > 1 or tok.endswith("/") \
+        or re.search(r"\.\w{1,5}$", names[-1] if names else "")
+    return names[-1].lstrip(".") if path and names else tok
+
+
+def clean(md: str) -> str:
+    """Removes what makes no sense to a listener: markdown, code, links, hashes, IDs, paths."""
+    text = re.sub(r"```.*?(```|\Z)", "\n", md, flags=re.S)        # code blocks
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)                 # images
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)             # link → text
+    text = re.sub(r"https?://\S+", "", text)                         # bare URLs
+    text = re.sub(r"^\s*\|?\s*:?-{3,}.*$", "", text, flags=re.M)     # table separators
+    text = text.replace("|", ", ")
+    text = re.sub(r"^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+", "", text, flags=re.M)
+    text = PATH_LIKE.sub(_path_name, text)
+    text = CODES.sub("", text)
+    text = re.sub(r"\b[\w-]{10,}\b", lambda m: "" if _is_id(m.group(0)) else m.group(0), text)
+    text = re.sub(r"(?<=[A-Za-z])/(?=[A-Za-z])", " ", text)          # stash/pull → stash pull
+    text = text.replace("_", " ")                                     # HF_HUB → HF HUB
+    text = re.sub(r"[*`~]+", "", text)
+    text = re.sub(r"(?<=\w)-(?=[\s,.;:)]|$)", "", text, flags=re.M)  # read-aloud-<hash> → read-aloud
+    text = re.sub(r"\(\s*[,;:.#-]*\s*\)", "", text)                  # parentheses left empty
+    text = re.sub(r"[ \t]+([,.;:)])", r"\1", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def detect(text: str) -> str:
+    """Most likely language, with preference for those in LANG_NAMES."""
+    from langdetect import DetectorFactory, detect_langs
+
+    DetectorFactory.seed = 0
+    try:
+        candidates = detect_langs(text)
+    except Exception:
+        return "en"
+    known = [c.lang for c in candidates if c.lang in LANG_NAMES]
+    return known[0] if known else candidates[0].lang
+
+
+def translate(text: str, lang: str) -> str:
+    name = LANG_NAMES.get(lang, lang)
+    out = subprocess.run(
+        ["claude", "-p", "--model", "haiku", "--tools", "", "--setting-sources", "",
+         "--no-session-persistence", "--system-prompt",
+         f"Translate the user's text into {name}. Keep the meaning and tone. "
+         "Output only the translation, with no preamble, notes or quotes.",
+         "Translate:"],
+        input=text, capture_output=True, text=True, check=True, cwd=tempfile.gettempdir(),
+        env={**os.environ, "READ_ALOUD_NO_SAVE": "1"},
+    )
+    return out.stdout.strip()
+
+
+def chunks(text: str, limits: tuple[int, ...] = (160, 240, 450)) -> list[str]:
+    """Growing chunks: the voice starts early and the next chunk is ready in time."""
+    parts, cur = [], ""
+    for sentence in re.split(r"(?<=[.!?:;])\s+|\n+", text):
+        limit = limits[min(len(parts), len(limits) - 1)]
+        if cur and len(cur) + len(sentence) > limit:
+            parts.append(cur)
+            cur = ""
+        cur = f"{cur} {sentence}".strip()
+    return parts + [cur] if cur else parts
+
+
+def split_point(text: str) -> int | None:
+    """Where to split a text too long for Kokoro: at the strongest punctuation, near the middle."""
+    for pause in (r"[.!?]\s", r"[;:]\s", r",\s", r"\s"):
+        cuts = [m.end() for m in re.finditer(pause, text)]
+        if cuts:
+            return min(cuts, key=lambda c: abs(c - len(text) / 2))
+    return None
+
+
+# punctuation inside numbers and names: phonemizer splits it off like real punctuation, and Kokoro pauses there
+# (Italian text only, so the spoken words are Italian)
+GLUED = [
+    (r"(?<=\d)\.(?=\d{3}\b)", ""),           # 1.500 → 1500
+    (r"(?<=\d),(?=\d)", " virgola "),        # 8,7 → 8 virgola 7
+    (r"(?<=\d):00\b", ""),                   # alle 9:00 → alle 9
+    (r"(?<=\d):(?=\d)", " e "),              # 15:53 → 15 e 53
+    (r"(?<=\w)\.(?=[^\W\d_])", " punto "),   # spec.md → spec punto md
+    (r"(?<=\w)[.:](?=\w)", " "),             # 13.11.2026, kb:load → 13 11 2026, kb load
+]
+# seconds of pause after a piece, by its final punctuation; inside a piece Kokoro makes the pauses
+PAUSES = {".": 0.4, "!": 0.4, "?": 0.4, ":": 0.3, ";": 0.3, ",": 0.1}
+
+
+# words that wordfreq assigns to the wrong language
+EN_WORDS = {"test", "file", "computer", "bug", "link", "web", "app", "server", "log", "browser", "email",
+            "chat", "team", "online", "password", "default", "script", "repo", "token", "input"}
+IT_WORDS = {"do", "ago"}
+CS_LETTERS = set("čďěňřšťůýž")  # only Czech among the languages of the texts read
+CS_ACUTE = set("áíú")  # Spanish too: García, Martínez
+
+
+def italian_phonemes(it_g2p):
+    """Phonemes for Italian with English and Czech words: each run follows the rules of its language.
+
+    it_g2p: the Italian EspeakG2P of the Kokoro pipeline (loading espeak-ng costs seconds).
+    """
+    from wordfreq import zipf_frequency
+
+    en_g2p = None  # spaCy costs ~3 s: only if the text has English words
+    cs_g2p = None
+
+    def is_cs(word: str) -> bool:
+        w = word.lower()
+        if word.isupper() or set(w) & set("ćđ"):  # acronyms (WTA), Croatian names (Čilić)
+            return False
+        if set(w) & CS_LETTERS:
+            return True
+        if set(w) & CS_ACUTE:
+            return zipf_frequency(w, "cs") > zipf_frequency(w, "es")
+        cs, other = zipf_frequency(w, "cs"), max(zipf_frequency(w, "it"), zipf_frequency(w, "en"))
+        return cs > 3 and cs > other + 1 and other < 3  # other < 3: ministra, ten stay out
+
+    def is_en(word: str) -> bool:
+        w = word.lower()
+        if w in EN_WORDS or w in IT_WORDS:
+            return w in EN_WORDS
+        return zipf_frequency(w, "en") > 3 and zipf_frequency(w, "en") > zipf_frequency(w, "it") + 1
+
+    def it_part(part: str) -> str:
+        elided = re.search(r"(\w+)['’]\s*$", part)  # l'hook: "l'" alone is read as the letter name
+        ps = it_g2p(part[:elided.start()] + elided.group(1) + "a" if elided else part)[0].strip()
+        ps = ps[:-1] if elided and ps.endswith("a") else ps
+        words, phones = part.split(), ps.split(" ")
+        if words and len(words) == len(phones) and len(words[-1].strip(",.;:'’")) <= 4:
+            # espeak stresses the last word of the run: il, sul, dell' before English must stay unstressed
+            phones[-1] = phones[-1].replace("ˈ", "").replace("ː", "")
+            ps = " ".join(phones)
+        return ps if elided else ps + " "
+
+    def phonemes(text: str) -> list[str]:
+        nonlocal en_g2p, cs_g2p
+        for pattern, spoken in GLUED:
+            text = re.sub(pattern, spoken, text)
+        text = text.strip()
+        runs: list[list[str]] = []  # [language, text]; spaces and punctuation stay in the current run
+        for tok in re.findall(r"\w+|\W+", text):
+            if re.match(r"\w", tok):
+                lang = "cs" if is_cs(tok) else "en" if is_en(tok) else "it"
+            else:
+                lang = runs[-1][0] if runs else "it"
+            if runs and runs[-1][0] == lang:
+                runs[-1][1] += tok
+            else:
+                runs.append([lang, tok])
+        if en_g2p is None and any(lang == "en" for lang, _ in runs):
+            from misaki import en, espeak
+
+            en_g2p = en.G2P(trf=False, british=False, fallback=espeak.EspeakFallback(british=False), unk="")
+        if cs_g2p is None and any(lang == "cs" for lang, _ in runs):
+            from misaki import espeak
+
+            cs_g2p = espeak.EspeakG2P(language="cs")
+
+        def cs_part(part: str) -> str:
+            # ř and dʑ are not in the vocabulary of Kokoro, which would drop them
+            ps = cs_g2p(part)[0].strip()
+            return ps.replace("r̝̊", "rʃ").replace("r̝", "rʒ").replace("dʑ", "ʣ") + " "
+
+        parts = {"en": lambda p: en_g2p(p)[0].strip() + " ", "cs": cs_part, "it": it_part}
+        ps = "".join(parts[lang](part) for lang, part in runs).strip()
+        cut = split_point(text)
+        if len(ps) <= 510 or cut is None:  # 510: Kokoro's maximum for one phoneme string
+            return [ps[:510]] if ps else []
+        return phonemes(text[:cut]) + phonemes(text[cut:])
+
+    return phonemes
+
+
+def render(model, text: str, lang: str):
+    """(piece, audio) in order, to play back to back: the pauses depend only on the punctuation."""
+    import numpy as np
+
+    voice, lang_code = VOICES.get(lang, VOICES["en"])
+    pipeline = model._get_pipeline(lang_code) if lang == "it" else None
+    phonemes = italian_phonemes(pipeline.g2p) if pipeline else None  # espeak reads English with Italian sounds
+    for piece in chunks(text):
+        segs = phonemes(piece) if phonemes else [piece]
+        for j, seg in enumerate(segs):
+            if phonemes:
+                results = list(pipeline.generate_from_tokens(seg, voice=voice, speed=SPEED, model=model))
+            else:
+                results = list(model.generate(seg, voice=voice, lang_code=lang_code, speed=SPEED))
+            if not results:  # piece without phonemes, for example only symbols
+                continue
+            audio = np.concatenate([np.array(r.audio, dtype=np.float32).reshape(-1) for r in results])
+            # Kokoro puts ~0.25 s of silence before and ~0.5 s after each piece: cut it and add the right pause
+            loud = np.flatnonzero(np.abs(audio) > 0.005)
+            if not loud.size:
+                continue
+            margin = model.sample_rate // 50  # 20 ms
+            end = seg.rstrip(" )\"'”»’")[-1:]
+            pause = PAUSES.get(end, PAUSES["."] if j == len(segs) - 1 else 0)  # end of line: like a full stop
+            yield seg, np.concatenate([audio[max(0, loud[0] - margin):loud[-1] + margin],
+                                       np.zeros(int(pause * model.sample_rate), dtype=np.float32)])
+
+
+class ModelMissing(RuntimeError):
+    """The model is not in the cache."""
+
+
+def worker(text: str, lang: str, target: str | None) -> bool:
+    """Local synthesis: renders the next piece while the previous one plays, in one audio stream."""
+    os.environ["HF_HUB_OFFLINE"] = "1"  # model already in the cache: no network
+    import queue
+    import threading
+
+    import mlx.core as mx
+    import sounddevice as sd
+    from mlx_audio.tts.utils import load_model
+
+    mx.set_cache_limit(512 * 2**20)  # without a limit the MLX cache grows with each piece, up to 36 GB
+
+    if target and target != lang:
+        text, lang = translate(text, target), target
+    try:
+        model = load_model(MODEL)
+    except FileNotFoundError as e:  # also LocalEntryNotFoundError of huggingface_hub
+        raise ModelMissing(f"model not in cache, run: read-aloud --setup ({e})") from e
+    model.repo_id = MODEL  # voices from the same cached repo, not from prince-canuma/Kokoro-82M
+
+    ready = queue.Queue()
+    errors: list[Exception] = []
+
+    def play() -> None:
+        # one stream: one afplay per piece added ~0.7 s of silence between pieces
+        try:
+            with sd.OutputStream(samplerate=model.sample_rate, channels=1, dtype="float32") as out:
+                first = True
+                while (audio := ready.get()) is not None:
+                    if first:
+                        print("▶", flush=True)  # the button waits for it: the voice is audible from here
+                        first = False
+                    out.write(audio)
+        except Exception as e:  # a thread would lose it: the caller of join raises it again
+            errors.append(e)
+
+    player = threading.Thread(target=play)
+    player.start()
+    spoke = False
+    try:
+        for _, audio in render(model, text, lang):
+            if errors:
+                break
+            ready.put(audio)
+            spoke = True
+    finally:
+        ready.put(None)  # also on an error: the player exits and the process ends
+        player.join()  # before the PIDFILE goes: stop() must find it while the voice speaks
+    if errors:
+        raise errors[0]
+    return spoke
+
+
+def log_error(e: Exception) -> None:
+    with LOG.open("a") as f:
+        f.write(f"{time.strftime('%F %T')} {type(e).__name__}: {e}\n")
+
+
+def release() -> None:
+    """Removes the PIDFILE if it still belongs to this process."""
+    if PIDFILE.exists() and PIDFILE.read_text() == str(os.getpgid(0)):
+        PIDFILE.unlink()
+
+
+def read() -> None:
+    """Exit codes: 0 read, 3 nothing to read, 4 model not in cache, 5 other error (in worker.log)."""
+    text = clean(sys.stdin.read())
+    if not text:
+        sys.exit(3)
+    if os.getpgrp() != os.getpid():
+        os.setsid()  # own group: stop() kills this reading and nothing else
+    stop()
+    PIDFILE.write_text(str(os.getpid()))
+    try:
+        if not worker(text, detect(text), None):
+            sys.exit(3)
+    except Exception as e:
+        log_error(e)
+        sys.exit(4 if isinstance(e, ModelMissing) else 5)
+    finally:
+        release()
+
+
+def stop() -> bool:
+    try:
+        pgid = int(PIDFILE.read_text())
+        # a leftover PIDFILE can point to a foreign process that took the same PID
+        command = subprocess.run(["ps", "-o", "command=", "-p", str(pgid)], capture_output=True, text=True).stdout
+        if not re.search(r"read-aloud --(worker|read)\b", command):
+            return False
+        os.killpg(pgid, signal.SIGKILL)  # the sound stops with the process, at once
+        return True
+    except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+        return False
+    finally:
+        PIDFILE.unlink(missing_ok=True)
+
+
+def preview(path: Path, width: int = 90) -> str:
+    line = clean(path.read_text()).replace("\n", " ")
+    return line[:width] + ("…" if len(line) > width else "")
+
+
+def main(argv: list[str]) -> None:
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__)
+        return
+    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)  # the replies can quote private data
+    if argv[:1] == ["--save"]:
+        return save()
+    if argv[:1] == ["--setup"]:
+        from huggingface_hub import snapshot_download
+
+        print(f"model in {snapshot_download(MODEL)}")
+        return
+    if argv[:1] == ["--worker"]:
+        try:
+            job = Path(argv[1])
+            spec = json.loads(job.read_text())
+            job.unlink()
+            worker(spec["text"], spec["lang"], spec.get("target"))
+        except Exception as e:
+            log_error(e)
+        finally:
+            release()
+        return
+    if argv[:1] == ["--read"]:
+        return read()
+    if argv[:1] == ["stop"]:
+        print("■ stopped" if stop() else "nothing to stop")
+        return
+
+    msgs = messages()
+    if not msgs:
+        print("No saved replies for this session (is the Stop hook missing?).")
+        return
+    if argv[:1] in (["-l"], ["--list"]):
+        for i, path in enumerate(msgs[:15], 1):
+            print(f"{i:>2}. {preview(path)}")
+        return
+
+    n, target = 1, None
+    for arg in argv:
+        if arg.isdigit():
+            n = int(arg)
+        elif re.fullmatch(r"[a-z]{2}", arg):
+            target = arg
+        else:
+            sys.exit(__doc__)
+    if n > len(msgs):
+        sys.exit(f"Only {len(msgs)} saved replies in this session.")
+
+    text = clean(msgs[n - 1].read_text())
+    lang = detect(text)
+    if target and not re.search(r"[^\W\d_]", text):  # only numbers or symbols: nothing to translate
+        lang, target = target, None
+    stop()
+    job = HOME / f"job-{time.time_ns()}.json"
+    job.write_text(json.dumps({"text": text, "lang": lang, "target": target}))
+    proc = subprocess.Popen(
+        [sys.executable, __file__, "--worker", str(job)],
+        start_new_session=True, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    PIDFILE.write_text(str(proc.pid))
+    action = f"{lang} → translating into {target}" if target and target != lang else lang
+    voice = VOICES.get(target or lang, VOICES["en"])[0]
+    print(f"▶ #{n} ({action}, voice {voice}): {preview(msgs[n - 1], 60)}")
+    print("  to stop: ! read-aloud stop")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

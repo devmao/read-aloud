@@ -1,0 +1,8 @@
+{
+  "name": "devmao",
+  "description": "Claude Code plugins by devmao",
+  "owner": { "name": "Maurizio Pucci" },
+  "plugins": [
+    { "name": "read-aloud", "source": "./", "description": "Reads Claude Code replies aloud with a local voice (Apple Silicon)" }
+  ]
+}
